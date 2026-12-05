@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <algorithm>
 #include <inttypes.h>
 #include <dlfcn.h>
@@ -725,12 +726,23 @@ bool VulkanRendererContext::createWinTexResources(WinTex& wt, int w, int h) {
     VkDescriptorImageInfo dii{}; dii.imageLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; dii.imageView=wt.view; dii.sampler=sampler;
     VkWriteDescriptorSet wr{}; wr.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr.dstSet=wt.ds; wr.dstBinding=0; wr.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr.descriptorCount=1; wr.pImageInfo=&dii;
     vk_.UpdateDescriptorSets(device,1,&wr,0,nullptr);
-    const VkDeviceSize stagingSize = static_cast<VkDeviceSize>(w) * h * 4;
-    wt.stagingBuffers.resize(MAX_FRAMES_IN_FLIGHT, VK_NULL_HANDLE);
-    wt.stagingMemories.resize(MAX_FRAMES_IN_FLIGHT, VK_NULL_HANDLE);
-    wt.stagingMapped.resize(MAX_FRAMES_IN_FLIGHT, nullptr);
-    wt.shadowPixels.resize(static_cast<size_t>(stagingSize));
+    if (w <= 0 || h <= 0) {
+        destroyWinTex(wt);
+        return false;
+    }
+    const uint64_t pixelBytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4;
+    if (pixelBytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+        || pixelBytes > static_cast<uint64_t>(std::numeric_limits<VkDeviceSize>::max())) {
+        RLOG_E("createWinTexResources: invalid texture size %dx%d", w, h);
+        destroyWinTex(wt);
+        return false;
+    }
+    const VkDeviceSize stagingSize = static_cast<VkDeviceSize>(pixelBytes);
     try {
+        wt.stagingBuffers.resize(MAX_FRAMES_IN_FLIGHT, VK_NULL_HANDLE);
+        wt.stagingMemories.resize(MAX_FRAMES_IN_FLIGHT, VK_NULL_HANDLE);
+        wt.stagingMapped.resize(MAX_FRAMES_IN_FLIGHT, nullptr);
+        wt.shadowPixels.resize(static_cast<size_t>(stagingSize));
         for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
             createBuffer(stagingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,

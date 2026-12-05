@@ -243,23 +243,38 @@ void VulkanRendererContext::createLogicalDevice() {
     vk_.GetPhysicalDeviceProperties(physicalDevice, &props);
     maxAnisotropy = props.limits.maxSamplerAnisotropy;
 
+    bool swapchainExtSupported = false;
+    bool ahbExtSupported = false;
     bool memoryModelExtSupported = false;
     bool float16ExtSupported = false;
     PFN_vkEnumerateDeviceExtensionProperties enumDevExts =
         (PFN_vkEnumerateDeviceExtensionProperties)gipa(instance, "vkEnumerateDeviceExtensionProperties");
-    { uint32_t n=0; if(enumDevExts) enumDevExts(physicalDevice,nullptr,&n,nullptr);
-      std::vector<VkExtensionProperties> av(n);
-      if(enumDevExts) enumDevExts(physicalDevice,nullptr,&n,av.data());
-      for (auto& e:av) {
-          if (strcmp(e.extensionName,"VK_EXT_filter_cubic")==0
-           || strcmp(e.extensionName,"VK_IMG_filter_cubic")==0) cubicSupported=true;
-          if (framegenArmed && strcmp(e.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME)==0) memoryModelExtSupported=true;
-          if (framegenArmed && strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)==0) float16ExtSupported=true;
-      } }
-    std::vector<const char*> extList = {
-        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-        VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
-    };
+    if (enumDevExts) {
+        uint32_t n = 0;
+        if (enumDevExts(physicalDevice, nullptr, &n, nullptr) != VK_SUCCESS) {
+            throw std::runtime_error("device extension enumeration");
+        }
+        std::vector<VkExtensionProperties> av(n);
+        if (n > 0 && enumDevExts(physicalDevice, nullptr, &n, av.data()) != VK_SUCCESS) {
+            throw std::runtime_error("device extension enumeration");
+        }
+        for (const auto& e : av) {
+            if (strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) swapchainExtSupported = true;
+            if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) ahbExtSupported = true;
+            if (strcmp(e.extensionName, "VK_EXT_filter_cubic") == 0
+                || strcmp(e.extensionName, "VK_IMG_filter_cubic") == 0) cubicSupported = true;
+            if (framegenArmed && strcmp(e.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0) memoryModelExtSupported = true;
+            if (framegenArmed && strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) == 0) float16ExtSupported = true;
+        }
+    }
+    if (!swapchainExtSupported) {
+        throw std::runtime_error("VK_KHR_swapchain is unavailable");
+    }
+
+    std::vector<const char*> extList = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    if (ahbExtSupported) {
+        extList.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+    }
     if (cubicSupported) extList.push_back("VK_EXT_filter_cubic");
     if (props.apiVersion < VK_API_VERSION_1_2 && memoryModelExtSupported) {
         extList.push_back(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
@@ -325,6 +340,10 @@ void VulkanRendererContext::createLogicalDevice() {
     if (vk_.CreateDevice(physicalDevice,&ci,nullptr,&device)!=VK_SUCCESS) throw std::runtime_error("device");
     vk_.GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
     loadDeviceDispatch();
+    if (!ahbExtSupported) {
+        vk_.GetAndroidHardwareBufferPropertiesANDROID = nullptr;
+        RLOG("Android Hardware Buffer import unavailable; using the regular texture upload path");
+    }
     if (framegenArmed && !vkd_load(instance, device, gipa)) {
         RLOG_E("Failed to load required Vulkan dispatch functions for LSFG");
     }
@@ -337,9 +356,47 @@ void VulkanRendererContext::createSwapchain() {
     VkSurfaceCapabilitiesKHR caps;
     vk_.GetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice,surface,&caps);
     swapchainExt=(caps.currentExtent.width!=0xFFFFFFFF)?caps.currentExtent:VkExtent2D{(uint32_t)surfaceWidth,(uint32_t)surfaceHeight};
-    uint32_t fmtN=0; vk_.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice,surface,&fmtN,nullptr);
-    std::vector<VkSurfaceFormatKHR> fmts(fmtN); vk_.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice,surface,&fmtN,fmts.data());
-    swapchainFmt = VK_FORMAT_R8G8B8A8_UNORM;
+    uint32_t fmtN = 0;
+    if (vk_.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &fmtN, nullptr) != VK_SUCCESS || fmtN == 0) {
+        throw std::runtime_error("surface formats unavailable");
+    }
+    std::vector<VkSurfaceFormatKHR> fmts(fmtN);
+    if (vk_.GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &fmtN, fmts.data()) != VK_SUCCESS) {
+        throw std::runtime_error("surface format enumeration");
+    }
+
+    VkSurfaceFormatKHR selectedFormat = fmts.front();
+    if (fmtN == 1 && fmts.front().format == VK_FORMAT_UNDEFINED) {
+        selectedFormat.format = VK_FORMAT_R8G8B8A8_UNORM;
+        selectedFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    } else {
+        const VkFormat preferredFormats[] = {
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_FORMAT_B8G8R8A8_UNORM,
+            VK_FORMAT_R8G8B8A8_SRGB,
+            VK_FORMAT_B8G8R8A8_SRGB
+        };
+        bool preferredFound = false;
+        for (VkFormat preferred : preferredFormats) {
+            for (const auto& available : fmts) {
+                if (available.format == preferred
+                    && available.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                    selectedFormat = available;
+                    preferredFound = true;
+                    break;
+                }
+            }
+            if (preferredFound) break;
+        }
+        if (!preferredFound) {
+            const auto srgbSpace = std::find_if(fmts.begin(), fmts.end(), [](const VkSurfaceFormatKHR& format) {
+                return format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+            });
+            if (srgbSpace != fmts.end()) selectedFormat = *srgbSpace;
+        }
+    }
+
+    swapchainFmt = selectedFormat.format;
     uint32_t imgCount = caps.minImageCount + 1 + framegenExtraImages();
     if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
 
@@ -373,7 +430,7 @@ void VulkanRendererContext::createSwapchain() {
     VkSwapchainKHR oldSwapchain=swapchain;
     VkSwapchainCreateInfoKHR ci{}; ci.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     ci.surface=surface; ci.minImageCount=imgCount; ci.imageFormat=swapchainFmt;
-    ci.imageColorSpace=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; ci.imageExtent=swapchainExt;
+    ci.imageColorSpace=selectedFormat.colorSpace; ci.imageExtent=swapchainExt;
     ci.imageArrayLayers=1;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (swapchainTransferDst) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;

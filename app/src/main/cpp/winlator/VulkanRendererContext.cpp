@@ -710,18 +710,16 @@ bool VulkanRendererContext::importAHBToWinTex(WinTex& wt, AHardwareBuffer* ahb) 
     if (desc.width == 0 || desc.height == 0 || desc.layers != 1) return false;
     if ((formatProperties.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) return false;
 
-    const bool usesExternalFormat = formatProperties.externalFormat != 0;
-    const VkFormat imageFormat = usesExternalFormat ? VK_FORMAT_UNDEFINED : formatProperties.format;
-    if (!usesExternalFormat && imageFormat == VK_FORMAT_UNDEFINED) return false;
-
-    VkExternalFormatANDROID externalFormat{};
-    externalFormat.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
-    externalFormat.externalFormat = formatProperties.externalFormat;
+    // This renderer's sampler does not use a YCbCr conversion object. Reject
+    // implementation-defined external formats instead of creating an invalid view.
+    if (formatProperties.externalFormat != 0 || formatProperties.format == VK_FORMAT_UNDEFINED) {
+        return false;
+    }
+    const VkFormat imageFormat = formatProperties.format;
 
     VkExternalMemoryImageCreateInfo externalMemory{};
     externalMemory.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
     externalMemory.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-    externalMemory.pNext = usesExternalFormat ? &externalFormat : nullptr;
 
     VkImageCreateInfo imageInfo{};
     imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -776,13 +774,8 @@ bool VulkanRendererContext::importAHBToWinTex(WinTex& wt, AHardwareBuffer* ahb) 
         return false;
     }
 
-    VkExternalFormatANDROID viewExternalFormat{};
-    viewExternalFormat.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
-    viewExternalFormat.externalFormat = formatProperties.externalFormat;
-
     VkImageViewCreateInfo viewInfo{};
     viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.pNext = usesExternalFormat ? &viewExternalFormat : nullptr;
     viewInfo.image = wt.img;
     viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
     viewInfo.format = imageFormat;

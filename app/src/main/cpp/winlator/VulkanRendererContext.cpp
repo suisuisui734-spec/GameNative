@@ -38,7 +38,11 @@ VulkanRendererContext::~VulkanRendererContext() {
         if (wt.view != VK_NULL_HANDLE) vk_.DestroyImageView(device, wt.view, nullptr);
         if (wt.img  != VK_NULL_HANDLE) vk_.DestroyImage(device, wt.img, nullptr);
         if (wt.mem  != VK_NULL_HANDLE) vk_.FreeMemory(device, wt.mem, nullptr);
-        if (wt.stg  != VK_NULL_HANDLE) { vk_.DestroyBuffer(device, wt.stg, nullptr); vk_.FreeMemory(device, wt.stgMem, nullptr); }
+        for (size_t i = 0; i < wt.stagingBuffers.size(); ++i) {
+            if (wt.stagingBuffers[i] != VK_NULL_HANDLE) vk_.DestroyBuffer(device, wt.stagingBuffers[i], nullptr);
+            if (i < wt.stagingMemories.size() && wt.stagingMemories[i] != VK_NULL_HANDLE)
+                vk_.FreeMemory(device, wt.stagingMemories[i], nullptr);
+        }
     }
     deleteQueue.clear();
     destroyLsfg();
@@ -684,11 +688,22 @@ bool VulkanRendererContext::createWinTexResources(WinTex& wt, int w, int h) {
     VkDescriptorImageInfo dii{}; dii.imageLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; dii.imageView=wt.view; dii.sampler=sampler;
     VkWriteDescriptorSet wr{}; wr.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr.dstSet=wt.ds; wr.dstBinding=0; wr.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr.descriptorCount=1; wr.pImageInfo=&dii;
     vk_.UpdateDescriptorSets(device,1,&wr,0,nullptr);
-    VkDeviceSize stgSz=(VkDeviceSize)w*h*4;
-    createBuffer(stgSz,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,wt.stg,wt.stgMem);
-    vk_.MapMemory(device,wt.stgMem,0,stgSz,0,&wt.mapped);
-    wt.cap=stgSz; wt.w=w; wt.h=h; wt.needsTransition=true;
+    const VkDeviceSize stagingSize = static_cast<VkDeviceSize>(w) * h * 4;
+    wt.stagingBuffers.resize(MAX_FRAMES_IN_FLIGHT, VK_NULL_HANDLE);
+    wt.stagingMemories.resize(MAX_FRAMES_IN_FLIGHT, VK_NULL_HANDLE);
+    wt.stagingMapped.resize(MAX_FRAMES_IN_FLIGHT, nullptr);
+    wt.shadowPixels.resize(static_cast<size_t>(stagingSize));
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        createBuffer(stagingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            wt.stagingBuffers[i], wt.stagingMemories[i]);
+        if (vk_.MapMemory(device, wt.stagingMemories[i], 0, stagingSize, 0,
+                          &wt.stagingMapped[i]) != VK_SUCCESS) {
+            destroyWinTex(wt);
+            return false;
+        }
+    }
+    wt.w=w; wt.h=h; wt.needsTransition=true;
     return true;
 }
 
@@ -839,7 +854,7 @@ void VulkanRendererContext::destroyWinTex(WinTex& wt) {
         wt = {};
         return;
     }
-    if (wt.img!=VK_NULL_HANDLE || wt.stg!=VK_NULL_HANDLE) {
+    if (wt.img != VK_NULL_HANDLE || !wt.stagingBuffers.empty()) {
         
         WinTex deferred = wt;
         deferred.isAHB = false;
@@ -1181,7 +1196,11 @@ void VulkanRendererContext::flushDeleteQueue() {
         if (wt.view!=VK_NULL_HANDLE) vk_.DestroyImageView(device,wt.view,nullptr);
         if (wt.img !=VK_NULL_HANDLE) vk_.DestroyImage(device,wt.img,nullptr);
         if (wt.mem !=VK_NULL_HANDLE) vk_.FreeMemory(device,wt.mem,nullptr);
-        if (wt.stg !=VK_NULL_HANDLE){vk_.DestroyBuffer(device,wt.stg,nullptr);vk_.FreeMemory(device,wt.stgMem,nullptr);}
+        for (size_t i = 0; i < wt.stagingBuffers.size(); ++i) {
+            if (wt.stagingBuffers[i] != VK_NULL_HANDLE) vk_.DestroyBuffer(device, wt.stagingBuffers[i], nullptr);
+            if (i < wt.stagingMemories.size() && wt.stagingMemories[i] != VK_NULL_HANDLE)
+                vk_.FreeMemory(device, wt.stagingMemories[i], nullptr);
+        }
     }
     deleteQueue.clear();
 }
@@ -1370,7 +1389,11 @@ ok=true;}catch(...){}
                 if (wt.view!=VK_NULL_HANDLE) vk_.DestroyImageView(device,wt.view,nullptr);
                 if (wt.img !=VK_NULL_HANDLE) vk_.DestroyImage(device,wt.img,nullptr);
                 if (wt.mem !=VK_NULL_HANDLE) vk_.FreeMemory(device,wt.mem,nullptr);
-                if (wt.stg !=VK_NULL_HANDLE){vk_.DestroyBuffer(device,wt.stg,nullptr);vk_.FreeMemory(device,wt.stgMem,nullptr);}
+                for (size_t i = 0; i < wt.stagingBuffers.size(); ++i) {
+                if (wt.stagingBuffers[i] != VK_NULL_HANDLE) vk_.DestroyBuffer(device, wt.stagingBuffers[i], nullptr);
+                if (i < wt.stagingMemories.size() && wt.stagingMemories[i] != VK_NULL_HANDLE)
+                    vk_.FreeMemory(device, wt.stagingMemories[i], nullptr);
+            }
             }
             deleteQueue.clear();
         }
@@ -1390,8 +1413,11 @@ ok=true;}catch(...){}
             DrawEntry de{wt.img,wt.ds,VK_NULL_HANDLE,re.x,re.y,wt.w,wt.h};
             de.isAHB=wt.isAHB;
             if (wt.needsTransition) { de.needsTransition=true; wt.needsTransition=false; }
-            if (wt.dirty && !wt.isAHB && wt.stg!=VK_NULL_HANDLE) {
-                de.upload=wt.stg;
+            if (wt.dirty && !wt.isAHB && currentFrame < wt.stagingBuffers.size()
+                && wt.stagingBuffers[currentFrame] != VK_NULL_HANDLE
+                && wt.stagingMapped[currentFrame] != nullptr) {
+                std::memcpy(wt.stagingMapped[currentFrame], wt.shadowPixels.data(), wt.shadowPixels.size());
+                de.upload=wt.stagingBuffers[currentFrame];
                 wt.dirty=false;
             } else if (wt.isAHB) {
                 wt.dirty=false;
@@ -1703,7 +1729,6 @@ void VulkanRendererContext::updateCursorImage(void* px, short w, short h, short 
 void VulkanRendererContext::updateWindowContent(int64_t id, void* px, short w, short h, short stride, int, int) {
     if (!px||w<=0||h<=0) return;
 
-    void* mapped=nullptr;
     {
         std::lock_guard<std::mutex> lk(renderMutex);
         WinTex& wt=texMap[id];
@@ -1711,21 +1736,16 @@ void VulkanRendererContext::updateWindowContent(int64_t id, void* px, short w, s
             if (wt.img!=VK_NULL_HANDLE) destroyWinTex(wt);
             if (!createWinTexResources(wt,w,h)) { texMap.erase(id); return; }
         }
-        mapped=wt.mapped;
-    }
-
-    if (!mapped) return;
-    const size_t dstPitch=(size_t)w*4;
-    const int32_t srcStride=stride>0?stride:w;
-    uint32_t* src2=static_cast<uint32_t*>(px);
-    uint8_t*  dst2=static_cast<uint8_t*>(mapped);
-    for (int row=0;row<h;++row)
-        memcpy(dst2+(size_t)row*dstPitch,
-               &src2[(size_t)row*srcStride],(size_t)w*4);
-    {
-        std::lock_guard<std::mutex> lk(renderMutex);
-        auto it=texMap.find(id);
-        if (it!=texMap.end()) it->second.dirty=true;
+        if (wt.isAHB || wt.shadowPixels.empty()) return;
+        const size_t dstPitch=(size_t)w*4;
+        const int32_t srcStride=stride>0?stride:w;
+        const uint32_t* src2=static_cast<const uint32_t*>(px);
+        uint8_t* dst2=wt.shadowPixels.data();
+        for (int row=0;row<h;++row) {
+            memcpy(dst2+(size_t)row*dstPitch,
+                   &src2[(size_t)row*srcStride],dstPitch);
+        }
+        wt.dirty=true;
     }
     needsRender.store(true); dirtyCV.notify_one();
 }

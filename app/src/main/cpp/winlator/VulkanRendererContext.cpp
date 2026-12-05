@@ -634,12 +634,43 @@ uint32_t VulkanRendererContext::findMemType(uint32_t filter, VkMemoryPropertyFla
 void VulkanRendererContext::createBuffer(VkDeviceSize sz, VkBufferUsageFlags usage,
     VkMemoryPropertyFlags props, VkBuffer& buf, VkDeviceMemory& mem)
 {
-    VkBufferCreateInfo bi{}; bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO; bi.size=sz; bi.usage=usage; bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
-    if (vk_.CreateBuffer(device,&bi,nullptr,&buf)!=VK_SUCCESS) throw std::runtime_error("buffer");
-    VkMemoryRequirements req; vk_.GetBufferMemoryRequirements(device,buf,&req);
-    VkMemoryAllocateInfo ai{}; ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize=req.size; ai.memoryTypeIndex=findMemType(req.memoryTypeBits,props);
-    if (vk_.AllocateMemory(device,&ai,nullptr,&mem)!=VK_SUCCESS) throw std::runtime_error("bufmem");
-    vk_.BindBufferMemory(device,buf,mem,0);
+    buf = VK_NULL_HANDLE;
+    mem = VK_NULL_HANDLE;
+    if (sz == 0) throw std::runtime_error("zero-sized buffer");
+
+    try {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = sz;
+        bi.usage = usage;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vk_.CreateBuffer(device, &bi, nullptr, &buf) != VK_SUCCESS) {
+            throw std::runtime_error("buffer");
+        }
+
+        VkMemoryRequirements req{};
+        vk_.GetBufferMemoryRequirements(device, buf, &req);
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = findMemType(req.memoryTypeBits, props);
+        if (vk_.AllocateMemory(device, &ai, nullptr, &mem) != VK_SUCCESS) {
+            throw std::runtime_error("bufmem");
+        }
+        if (vk_.BindBufferMemory(device, buf, mem, 0) != VK_SUCCESS) {
+            throw std::runtime_error("bind buffer memory");
+        }
+    } catch (...) {
+        if (mem != VK_NULL_HANDLE) {
+            vk_.FreeMemory(device, mem, nullptr);
+            mem = VK_NULL_HANDLE;
+        }
+        if (buf != VK_NULL_HANDLE) {
+            vk_.DestroyBuffer(device, buf, nullptr);
+            buf = VK_NULL_HANDLE;
+        }
+        throw;
+    }
 }
 
 VkCommandBuffer VulkanRendererContext::beginOneTime() {
@@ -679,7 +710,13 @@ bool VulkanRendererContext::createWinTexResources(WinTex& wt, int w, int h) {
     VkMemoryRequirements req; vk_.GetImageMemoryRequirements(device,wt.img,&req);
     VkMemoryAllocateInfo ai{}; ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize=req.size; ai.memoryTypeIndex=findMemType(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (vk_.AllocateMemory(device,&ai,nullptr,&wt.mem)!=VK_SUCCESS){vk_.DestroyImage(device,wt.img,nullptr);wt.img=VK_NULL_HANDLE;return false;}
-    vk_.BindImageMemory(device,wt.img,wt.mem,0);
+    if (vk_.BindImageMemory(device, wt.img, wt.mem, 0) != VK_SUCCESS) {
+        vk_.FreeMemory(device, wt.mem, nullptr);
+        vk_.DestroyImage(device, wt.img, nullptr);
+        wt.mem = VK_NULL_HANDLE;
+        wt.img = VK_NULL_HANDLE;
+        return false;
+    }
     VkImageViewCreateInfo vi{}; vi.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; vi.image=wt.img; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=VK_FORMAT_B8G8R8A8_UNORM; vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     vi.components={swapRB?VK_COMPONENT_SWIZZLE_B:VK_COMPONENT_SWIZZLE_IDENTITY,VK_COMPONENT_SWIZZLE_IDENTITY,swapRB?VK_COMPONENT_SWIZZLE_R:VK_COMPONENT_SWIZZLE_IDENTITY,VK_COMPONENT_SWIZZLE_IDENTITY};
     if (vk_.CreateImageView(device,&vi,nullptr,&wt.view)!=VK_SUCCESS){destroyWinTex(wt);return false;}
@@ -693,15 +730,22 @@ bool VulkanRendererContext::createWinTexResources(WinTex& wt, int w, int h) {
     wt.stagingMemories.resize(MAX_FRAMES_IN_FLIGHT, VK_NULL_HANDLE);
     wt.stagingMapped.resize(MAX_FRAMES_IN_FLIGHT, nullptr);
     wt.shadowPixels.resize(static_cast<size_t>(stagingSize));
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
-        createBuffer(stagingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            wt.stagingBuffers[i], wt.stagingMemories[i]);
-        if (vk_.MapMemory(device, wt.stagingMemories[i], 0, stagingSize, 0,
-                          &wt.stagingMapped[i]) != VK_SUCCESS) {
-            destroyWinTex(wt);
-            return false;
+    try {
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            createBuffer(stagingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                wt.stagingBuffers[i], wt.stagingMemories[i]);
+            if (vk_.MapMemory(device, wt.stagingMemories[i], 0, stagingSize, 0,
+                              &wt.stagingMapped[i]) != VK_SUCCESS) {
+                destroyWinTex(wt);
+                return false;
+            }
         }
+    } catch (const std::exception& error) {
+        RLOG_E("createWinTexResources: staging allocation failed for %dx%d: %s",
+            w, h, error.what());
+        destroyWinTex(wt);
+        return false;
     }
     wt.w=w; wt.h=h; wt.needsTransition=true;
     return true;

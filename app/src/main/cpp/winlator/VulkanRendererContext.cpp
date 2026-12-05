@@ -249,32 +249,33 @@ void VulkanRendererContext::createLogicalDevice() {
     bool float16ExtSupported = false;
     PFN_vkEnumerateDeviceExtensionProperties enumDevExts =
         (PFN_vkEnumerateDeviceExtensionProperties)gipa(instance, "vkEnumerateDeviceExtensionProperties");
-    if (enumDevExts) {
-        uint32_t n = 0;
-        if (enumDevExts(physicalDevice, nullptr, &n, nullptr) != VK_SUCCESS) {
-            throw std::runtime_error("device extension enumeration");
-        }
-        std::vector<VkExtensionProperties> av(n);
-        if (n > 0 && enumDevExts(physicalDevice, nullptr, &n, av.data()) != VK_SUCCESS) {
-            throw std::runtime_error("device extension enumeration");
-        }
-        for (const auto& e : av) {
-            if (strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) swapchainExtSupported = true;
-            if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) ahbExtSupported = true;
-            if (strcmp(e.extensionName, "VK_EXT_filter_cubic") == 0
-                || strcmp(e.extensionName, "VK_IMG_filter_cubic") == 0) cubicSupported = true;
-            if (framegenArmed && strcmp(e.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0) memoryModelExtSupported = true;
-            if (framegenArmed && strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) == 0) float16ExtSupported = true;
-        }
+    if (!enumDevExts) throw std::runtime_error("device extension enumeration unavailable");
+
+    uint32_t extensionCount = 0;
+    if (enumDevExts(physicalDevice, nullptr, &extensionCount, nullptr) != VK_SUCCESS) {
+        throw std::runtime_error("device extension enumeration");
     }
-    if (!swapchainExtSupported) {
-        throw std::runtime_error("VK_KHR_swapchain is unavailable");
+    std::vector<VkExtensionProperties> availableExtensions(extensionCount);
+    if (extensionCount > 0
+        && enumDevExts(physicalDevice, nullptr, &extensionCount, availableExtensions.data()) != VK_SUCCESS) {
+        throw std::runtime_error("device extension enumeration");
+    }
+    for (const auto& extension : availableExtensions) {
+        if (strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) swapchainExtSupported = true;
+        if (strcmp(extension.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) ahbExtSupported = true;
+        if (strcmp(extension.extensionName, "VK_EXT_filter_cubic") == 0
+            || strcmp(extension.extensionName, "VK_IMG_filter_cubic") == 0) cubicSupported = true;
+        if (framegenArmed && strcmp(extension.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0) memoryModelExtSupported = true;
+        if (framegenArmed && strcmp(extension.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) == 0) float16ExtSupported = true;
     }
 
-    std::vector<const char*> extList = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    if (ahbExtSupported) {
-        extList.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
-    }
+    if (!swapchainExtSupported) throw std::runtime_error("VK_KHR_swapchain is unavailable");
+    if (!ahbExtSupported) throw std::runtime_error("Android Hardware Buffer Vulkan import is unavailable");
+
+    std::vector<const char*> extList = {
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+        VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
+    };
     if (cubicSupported) extList.push_back("VK_EXT_filter_cubic");
     if (props.apiVersion < VK_API_VERSION_1_2 && memoryModelExtSupported) {
         extList.push_back(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
@@ -696,102 +697,149 @@ bool VulkanRendererContext::createWinTexResources(WinTex& wt, int w, int h) {
 }
 
 bool VulkanRendererContext::importAHBToWinTex(WinTex& wt, AHardwareBuffer* ahb) {
-    if (!vk_.GetAndroidHardwareBufferPropertiesANDROID)
-        return false;
+    if (!ahb || !vk_.GetAndroidHardwareBufferPropertiesANDROID) return false;
 
-    VkAndroidHardwareBufferFormatPropertiesANDROID fmtP{};
-    fmtP.sType=VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
-    VkAndroidHardwareBufferPropertiesANDROID props{};
-    props.sType=VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
-    props.pNext=&fmtP;
-    if (vk_.GetAndroidHardwareBufferPropertiesANDROID(device,ahb,&props)!=VK_SUCCESS)
+    VkAndroidHardwareBufferFormatPropertiesANDROID formatProperties{};
+    formatProperties.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
+
+    VkAndroidHardwareBufferPropertiesANDROID properties{};
+    properties.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    properties.pNext = &formatProperties;
+    if (vk_.GetAndroidHardwareBufferPropertiesANDROID(device, ahb, &properties) != VK_SUCCESS) {
         return false;
+    }
 
     AHardwareBuffer_Desc desc{};
-    AHardwareBuffer_describe(ahb,&desc);
+    AHardwareBuffer_describe(ahb, &desc);
+    if (desc.width == 0 || desc.height == 0 || desc.layers != 1) return false;
+    if ((formatProperties.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) return false;
 
-    VkExternalFormatANDROID ef{};
-    ef.sType=VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
-    ef.externalFormat=swapRB ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+    const bool usesExternalFormat = formatProperties.externalFormat != 0;
+    const VkFormat imageFormat = usesExternalFormat ? VK_FORMAT_UNDEFINED : formatProperties.format;
+    if (!usesExternalFormat && imageFormat == VK_FORMAT_UNDEFINED) return false;
 
-    VkExternalMemoryImageCreateInfo emi{};
-    emi.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
-    emi.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-    ef.pNext=const_cast<void*>(emi.pNext);
-    emi.pNext=&ef;
+    VkExternalFormatANDROID externalFormat{};
+    externalFormat.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
+    externalFormat.externalFormat = formatProperties.externalFormat;
 
-    VkImageCreateInfo ii{};
-    ii.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ii.pNext=&emi; ii.imageType=VK_IMAGE_TYPE_2D;
-    ii.format=swapRB ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
-    ii.extent={desc.width,desc.height,1};
-    ii.mipLevels=1; ii.arrayLayers=1; ii.samples=VK_SAMPLE_COUNT_1_BIT;
-    ii.tiling=VK_IMAGE_TILING_OPTIMAL; ii.usage=VK_IMAGE_USAGE_SAMPLED_BIT;
-    ii.sharingMode=VK_SHARING_MODE_EXCLUSIVE; ii.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vk_.CreateImage(device,&ii,nullptr,&wt.img)!=VK_SUCCESS)
-        return false;
+    VkExternalMemoryImageCreateInfo externalMemory{};
+    externalMemory.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    externalMemory.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    externalMemory.pNext = usesExternalFormat ? &externalFormat : nullptr;
 
-    VkImportAndroidHardwareBufferInfoANDROID imp{};
-    imp.sType=VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
-    imp.buffer=ahb;
+    VkImageCreateInfo imageInfo{};
+    imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageInfo.pNext = &externalMemory;
+    imageInfo.imageType = VK_IMAGE_TYPE_2D;
+    imageInfo.format = imageFormat;
+    imageInfo.extent = {desc.width, desc.height, 1};
+    imageInfo.mipLevels = 1;
+    imageInfo.arrayLayers = 1;
+    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vk_.CreateImage(device, &imageInfo, nullptr, &wt.img) != VK_SUCCESS) return false;
 
-    VkMemoryDedicatedAllocateInfo ded{};
-    ded.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-    ded.pNext=&imp; ded.image=wt.img;
+    VkImportAndroidHardwareBufferInfoANDROID importInfo{};
+    importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
+    importInfo.buffer = ahb;
 
-    VkMemoryAllocateInfo mai{};
-    mai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.pNext=&ded; mai.allocationSize=props.allocationSize;
-    mai.memoryTypeIndex=findMemType(props.memoryTypeBits,0);
-    if (vk_.AllocateMemory(device,&mai,nullptr,&wt.mem)!=VK_SUCCESS){
-        vk_.DestroyImage(device,wt.img,nullptr);
-        wt.img=VK_NULL_HANDLE;
-        return false;
+    VkMemoryDedicatedAllocateInfo dedicatedInfo{};
+    dedicatedInfo.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicatedInfo.pNext = &importInfo;
+    dedicatedInfo.image = wt.img;
+
+    uint32_t memoryTypeIndex = 0;
+    while (memoryTypeIndex < 32
+        && (properties.memoryTypeBits & (1u << memoryTypeIndex)) == 0) {
+        ++memoryTypeIndex;
     }
-    vk_.BindImageMemory(device,wt.img,wt.mem,0);
-
-    VkExternalFormatANDROID vef{};
-    vef.sType=VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
-    vef.externalFormat=swapRB ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
-
-    VkImageViewCreateInfo vi{};
-    vi.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    vi.pNext=&vef; vi.image=wt.img; vi.viewType=VK_IMAGE_VIEW_TYPE_2D;
-    vi.format=swapRB ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
-    vi.components={VK_COMPONENT_SWIZZLE_IDENTITY,VK_COMPONENT_SWIZZLE_IDENTITY,
-                   VK_COMPONENT_SWIZZLE_IDENTITY,VK_COMPONENT_SWIZZLE_IDENTITY};
-    vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-    if (vk_.CreateImageView(device,&vi,nullptr,&wt.view)!=VK_SUCCESS){
-        destroyWinTex(wt);
+    if (memoryTypeIndex >= 32) {
+        vk_.DestroyImage(device, wt.img, nullptr);
+        wt.img = VK_NULL_HANDLE;
         return false;
     }
 
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool=winTexPool; dsai.descriptorSetCount=1; dsai.pSetLayouts=&dsLayout;
-    VkResult dsRes=vk_.AllocateDescriptorSets(device,&dsai,&wt.ds);
-    if (dsRes==VK_ERROR_OUT_OF_POOL_MEMORY){
-        RLOG_E("importAHBToWinTex: descriptor pool exhausted for AHB texture");
-        destroyWinTex(wt);
+    VkMemoryAllocateInfo allocationInfo{};
+    allocationInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocationInfo.pNext = &dedicatedInfo;
+    allocationInfo.allocationSize = properties.allocationSize;
+    allocationInfo.memoryTypeIndex = memoryTypeIndex;
+    if (vk_.AllocateMemory(device, &allocationInfo, nullptr, &wt.mem) != VK_SUCCESS) {
+        vk_.DestroyImage(device, wt.img, nullptr);
+        wt.img = VK_NULL_HANDLE;
         return false;
     }
-    if (dsRes!=VK_SUCCESS){ destroyWinTex(wt); return false; }
+    if (vk_.BindImageMemory(device, wt.img, wt.mem, 0) != VK_SUCCESS) {
+        vk_.FreeMemory(device, wt.mem, nullptr);
+        vk_.DestroyImage(device, wt.img, nullptr);
+        wt.mem = VK_NULL_HANDLE;
+        wt.img = VK_NULL_HANDLE;
+        return false;
+    }
 
-    VkDescriptorImageInfo dii{};
-    dii.imageLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    dii.imageView=wt.view; dii.sampler=sampler;
+    VkExternalFormatANDROID viewExternalFormat{};
+    viewExternalFormat.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
+    viewExternalFormat.externalFormat = formatProperties.externalFormat;
 
-    VkWriteDescriptorSet wr{};
-    wr.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    wr.dstSet=wt.ds; wr.dstBinding=0;
-    wr.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    wr.descriptorCount=1; wr.pImageInfo=&dii;
-    vk_.UpdateDescriptorSets(device,1,&wr,0,nullptr);
+    VkImageViewCreateInfo viewInfo{};
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewInfo.pNext = usesExternalFormat ? &viewExternalFormat : nullptr;
+    viewInfo.image = wt.img;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = imageFormat;
+    viewInfo.components = {
+        VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY
+    };
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vk_.CreateImageView(device, &viewInfo, nullptr, &wt.view) != VK_SUCCESS) {
+        vk_.FreeMemory(device, wt.mem, nullptr);
+        vk_.DestroyImage(device, wt.img, nullptr);
+        wt.mem = VK_NULL_HANDLE;
+        wt.img = VK_NULL_HANDLE;
+        return false;
+    }
 
-    wt.needsTransition=true;
-    wt.isAHB=true;
-    wt.w=(int)desc.width;
-    wt.h=(int)desc.height;
+    VkDescriptorSetAllocateInfo descriptorAllocation{};
+    descriptorAllocation.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    descriptorAllocation.descriptorPool = winTexPool;
+    descriptorAllocation.descriptorSetCount = 1;
+    descriptorAllocation.pSetLayouts = &dsLayout;
+    const VkResult descriptorResult = vk_.AllocateDescriptorSets(
+        device, &descriptorAllocation, &wt.ds);
+    if (descriptorResult != VK_SUCCESS) {
+        vk_.DestroyImageView(device, wt.view, nullptr);
+        vk_.FreeMemory(device, wt.mem, nullptr);
+        vk_.DestroyImage(device, wt.img, nullptr);
+        wt.view = VK_NULL_HANDLE;
+        wt.mem = VK_NULL_HANDLE;
+        wt.img = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkDescriptorImageInfo imageDescriptor{};
+    imageDescriptor.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageDescriptor.imageView = wt.view;
+    imageDescriptor.sampler = sampler;
+
+    VkWriteDescriptorSet descriptorWrite{};
+    descriptorWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    descriptorWrite.dstSet = wt.ds;
+    descriptorWrite.dstBinding = 0;
+    descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    descriptorWrite.descriptorCount = 1;
+    descriptorWrite.pImageInfo = &imageDescriptor;
+    vk_.UpdateDescriptorSets(device, 1, &descriptorWrite, 0, nullptr);
+
+    wt.needsTransition = true;
+    wt.isAHB = true;
+    wt.w = static_cast<int>(desc.width);
+    wt.h = static_cast<int>(desc.height);
     return true;
 }
 

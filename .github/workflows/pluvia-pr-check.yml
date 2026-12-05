@@ -29,15 +29,10 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
-      - name: Inject credentials
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        run: |
-          cat <<EOF > local.properties
-          POSTHOG_API_KEY=${{ secrets.POSTHOG_API_KEY }}
-          POSTHOG_HOST=${{ secrets.POSTHOG_HOST }}
-          EOF
+      # Unit tests do not need production analytics credentials. Use inert values
+      # for every PR so generated BuildConfig fields are always valid and no secrets
+      # are exposed to fork builds.
       - name: Inject dummy credentials
-        if: github.event.pull_request.head.repo.full_name != github.repository
         run: |
           cat <<EOF > local.properties
           POSTHOG_API_KEY=dummy

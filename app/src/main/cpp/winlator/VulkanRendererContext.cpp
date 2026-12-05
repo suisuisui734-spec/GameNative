@@ -341,10 +341,6 @@ void VulkanRendererContext::createLogicalDevice() {
     if (vk_.CreateDevice(physicalDevice,&ci,nullptr,&device)!=VK_SUCCESS) throw std::runtime_error("device");
     vk_.GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
     loadDeviceDispatch();
-    if (!ahbExtSupported) {
-        vk_.GetAndroidHardwareBufferPropertiesANDROID = nullptr;
-        RLOG("Android Hardware Buffer import unavailable; using the regular texture upload path");
-    }
     if (framegenArmed && !vkd_load(instance, device, gipa)) {
         RLOG_E("Failed to load required Vulkan dispatch functions for LSFG");
     }

@@ -213,10 +213,10 @@ private:
         VkDeviceMemory       mem            = VK_NULL_HANDLE;
         VkImageView          view           = VK_NULL_HANDLE;
         VkDescriptorSet      ds             = VK_NULL_HANDLE;
-        VkBuffer             stg            = VK_NULL_HANDLE;
-        VkDeviceMemory       stgMem         = VK_NULL_HANDLE;
-        void*                mapped         = nullptr;
-        VkDeviceSize         cap            = 0;
+        std::vector<VkBuffer>       stagingBuffers;
+        std::vector<VkDeviceMemory> stagingMemories;
+        std::vector<void*>          stagingMapped;
+        std::vector<uint8_t>        shadowPixels;
         int                  w              = 0;
         int                  h              = 0;
         bool                 dirty          = false;
